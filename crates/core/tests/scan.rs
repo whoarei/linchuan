@@ -128,6 +128,10 @@ async fn pickup_downloads_original_bytes_for_multiple_visitors_until_closed() {
 #[tokio::test]
 async fn incomplete_submission_can_retry_and_successful_retry_returns_same_receipt() {
     let (directory, app, boot, client) = start().await;
+    let receive_root = directory.path().join("自选目录");
+    app.set_receive_directory(receive_root.to_string_lossy().into_owned())
+        .await
+        .unwrap();
     let owner = format!("{}/api/scan", boot.address);
     let page: Value = client
         .post(&owner)
@@ -144,6 +148,17 @@ async fn incomplete_submission_can_retry_and_successful_retry_returns_same_recei
         .await
         .unwrap();
     let id = page["id"].as_str().unwrap();
+    let saved = receive_root.join("扫码收件");
+    assert!(saved.is_dir());
+    assert_eq!(page["directory"], saved.to_string_lossy().as_ref());
+    assert_eq!(
+        app.scan_receive_directory(id).unwrap(),
+        saved.to_string_lossy()
+    );
+    let next_root = directory.path().join("新接收目录");
+    app.set_receive_directory(next_root.to_string_lossy().into_owned())
+        .await
+        .unwrap();
     let upload = format!("{owner}/visit/{id}/files/00000000000000000000000000000000");
     let submit = |body| {
         client
@@ -151,7 +166,6 @@ async fn incomplete_submission_can_retry_and_successful_retry_returns_same_recei
             .query(&[("name", "作业.txt"), ("size", "3")])
             .body(body)
     };
-    let saved = directory.path().join("received");
     assert_eq!(
         submit("ab").send().await.unwrap().status(),
         StatusCode::BAD_REQUEST
@@ -190,5 +204,7 @@ async fn incomplete_submission_can_retry_and_successful_retry_returns_same_recei
         .await
         .unwrap();
     assert_eq!(list[0]["submissions"].as_array().unwrap().len(), 1);
+    assert!(!receive_root.join("作业.txt").exists());
+    assert!(!next_root.join("扫码收件").exists());
     app.stop();
 }

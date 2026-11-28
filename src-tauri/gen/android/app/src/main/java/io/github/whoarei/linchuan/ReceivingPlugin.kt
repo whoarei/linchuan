@@ -45,17 +45,27 @@ class ReceiveOptions {
 class ReceivingPlugin(private val activity: Activity) : Plugin(activity) {
   private val resolver get() = activity.contentResolver
 
+  private fun downloadsPath(directory: String): String? = when {
+    directory == "@downloads" -> "${Environment.DIRECTORY_DOWNLOADS}/邻传"
+    directory.startsWith("@downloads/") -> "${Environment.DIRECTORY_DOWNLOADS}/邻传/${directory.removePrefix("@downloads/")}"
+    else -> null
+  }
+
+  private fun directoryId(uri: Uri): String = if (uri.pathSegments.getOrNull(2) == "document")
+    DocumentsContract.getDocumentId(uri) else DocumentsContract.getTreeDocumentId(uri)
+
   private fun localDirectory(directory: String): Pair<File, File> {
     val root: File
     val target: File
-    if (directory == "@downloads") {
+    val downloads = downloadsPath(directory)
+    if (downloads != null) {
       root = Environment.getExternalStorageDirectory()
-      target = File(root, "${Environment.DIRECTORY_DOWNLOADS}/邻传")
+      target = File(root, downloads)
     } else {
       val uri = Uri.parse(directory)
       if (uri.authority != "com.android.externalstorage.documents")
         throw Exception("所选文档提供器无法查询本地磁盘空间，请选择本机存储目录")
-      val id = DocumentsContract.getTreeDocumentId(uri)
+      val id = directoryId(uri)
       val volume = id.substringBefore(':')
       root = if (volume.equals("primary", true)) Environment.getExternalStorageDirectory()
         else if (Build.VERSION.SDK_INT >= 30) {
@@ -68,6 +78,31 @@ class ReceivingPlugin(private val activity: Activity) : Plugin(activity) {
         throw Exception("目录不属于所选存储卷")
     }
     return Pair(root, target)
+  }
+
+  @Command
+  @Synchronized
+  fun receiveSubdirectory(invoke: Invoke) {
+    try {
+      val args = invoke.parseArgs(ReceiveOptions::class.java)
+      val name = args.name
+      val directory = if (args.directory == "@downloads") {
+        // MediaStore creates the relative path when the first file is saved.
+        "${args.directory}/$name"
+      } else {
+        val tree = Uri.parse(args.directory)
+        val existing = findEntry(args.directory, name)
+        val child = if (existing != null) Uri.parse(existing.location) else {
+          val parent = DocumentsContract.buildDocumentUriUsingTree(tree, directoryId(tree))
+          DocumentsContract.createDocument(resolver, parent, DocumentsContract.Document.MIME_TYPE_DIR, name)
+            ?: throw Exception("目标目录不可写")
+        }
+        if (resolver.getType(child) != DocumentsContract.Document.MIME_TYPE_DIR || displayName(child) != name)
+          throw Exception("子目录名称已被占用")
+        child.toString()
+      }
+      invoke.resolve(JSObject().put("directory", directory))
+    } catch (e: Exception) { invoke.reject("无法创建扫码收件目录：${e.message}") }
   }
 
   @Command
@@ -98,7 +133,7 @@ class ReceivingPlugin(private val activity: Activity) : Plugin(activity) {
     }
     if (directory.startsWith("content://")) {
       val tree = Uri.parse(directory)
-      val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+      val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, directoryId(tree))
       val cols = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, OpenableColumns.DISPLAY_NAME,
         OpenableColumns.SIZE, DocumentsContract.Document.COLUMN_LAST_MODIFIED, DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_FLAGS)
       val cursor = resolver.query(children, cols, null, null, null) ?: throw Exception("无法检查所选目录")
@@ -117,8 +152,9 @@ class ReceivingPlugin(private val activity: Activity) : Plugin(activity) {
       }
     } else if (Build.VERSION.SDK_INT >= 29) {
       val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+      val relativePath = downloadsPath(directory) ?: throw Exception("下载目录不可用")
       resolver.query(collection, arrayOf("_id", "_display_name", "_size", "date_modified", "_data"),
-        "relative_path=? AND _display_name=?", arrayOf("${Environment.DIRECTORY_DOWNLOADS}/邻传/", name), null)?.use {
+        "relative_path=? AND _display_name=?", arrayOf("$relativePath/", name), null)?.use {
         if (it.moveToFirst()) {
           val uri = android.content.ContentUris.withAppendedId(collection, it.getLong(0))
           val disk = it.getString(4)?.let { path -> File(path) } ?: File(folder, it.getString(1))
@@ -147,7 +183,8 @@ class ReceivingPlugin(private val activity: Activity) : Plugin(activity) {
   @Command
   fun beginFile(invoke: Invoke) {
     val args = invoke.parseArgs(ReceiveOptions::class.java)
-    if (args.directory == "@downloads" && Build.VERSION.SDK_INT < 29 &&
+    val downloads = downloadsPath(args.directory)
+    if (downloads != null && Build.VERSION.SDK_INT < 29 &&
       activity.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
       requestPermissionForAlias("legacy-storage", invoke, "outputPermissionResult")
       return
@@ -165,11 +202,11 @@ class ReceivingPlugin(private val activity: Activity) : Plugin(activity) {
           val temp = File.createTempFile(".linchuan-", ".part", existing.file!!.parentFile)
           location = temp.absolutePath
           descriptor = ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_WRITE_ONLY)
-        } else if (args.directory == "@downloads" && Build.VERSION.SDK_INT >= 29) {
+        } else if (downloads != null && Build.VERSION.SDK_INT >= 29) {
           val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, outputName)
             put(MediaStore.Downloads.MIME_TYPE, args.mime)
-            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/邻传")
+            put(MediaStore.Downloads.RELATIVE_PATH, downloads)
             put(MediaStore.Downloads.IS_PENDING, 1)
           }
           val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: throw Exception("无法创建文件")
@@ -178,7 +215,7 @@ class ReceivingPlugin(private val activity: Activity) : Plugin(activity) {
           descriptor = resolver.openFileDescriptor(uri, "w") ?: throw Exception("目标目录不可写")
         } else if (args.directory.startsWith("content://")) {
           val tree = Uri.parse(args.directory)
-          val id = DocumentsContract.getTreeDocumentId(tree)
+          val id = directoryId(tree)
           val parent = DocumentsContract.buildDocumentUriUsingTree(tree, id)
           val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id)
           val names = mutableSetOf<String>()
@@ -192,8 +229,8 @@ class ReceivingPlugin(private val activity: Activity) : Plugin(activity) {
           if (args.strict && displayName(uri) != outputName) throw Exception("目标名称已被占用，请重新接收")
           descriptor = resolver.openFileDescriptor(uri, "w") ?: throw Exception("目标目录不可写")
         } else {
-          val folder = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "邻传")
-          if (!folder.isDirectory && !folder.mkdirs()) throw Exception("无法创建下载目录")
+          val folder = localDirectory(args.directory).second
+          if (!folder.isDirectory && !folder.mkdirs() && !folder.isDirectory) throw Exception("无法创建下载目录")
           val target = (0..(if (args.strict) 0 else 9999)).asSequence().map { File(folder, numbered(args.name, it)) }.firstOrNull { it.createNewFile() }
             ?: throw Exception("同名文件过多")
           location = target.absolutePath
@@ -355,9 +392,9 @@ class ReceivingPlugin(private val activity: Activity) : Plugin(activity) {
   fun describeDirectory(invoke: Invoke) {
     try {
       val directory = invoke.parseArgs(ReceiveOptions::class.java).directory
-      val label = if (directory == "@downloads") "下载/邻传" else {
+      val label = downloadsPath(directory)?.replaceFirst("${Environment.DIRECTORY_DOWNLOADS}/", "下载/") ?: run {
         val tree = Uri.parse(directory)
-        displayName(DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree)))
+        displayName(DocumentsContract.buildDocumentUriUsingTree(tree, directoryId(tree)))
           ?: "已选择的文件夹"
       }
       invoke.resolve(JSObject().put("label", label))
@@ -459,9 +496,12 @@ class ReceivingPlugin(private val activity: Activity) : Plugin(activity) {
       val args = invoke.parseArgs(ReceiveOptions::class.java)
       if (args.directory.startsWith("content://")) {
         val tree = Uri.parse(args.directory)
-        val uri = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+        val uri = DocumentsContract.buildDocumentUriUsingTree(tree, directoryId(tree))
         activity.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, DocumentsContract.Document.MIME_TYPE_DIR)
           .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+      } else if (args.directory.startsWith("@downloads/")) {
+        val uri = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:${downloadsPath(args.directory)}")
+        activity.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, DocumentsContract.Document.MIME_TYPE_DIR))
       } else activity.startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
       invoke.resolve()
     } catch (e: Exception) { invoke.reject("无法打开文件夹，请使用系统文件管理器：${e.message}") }

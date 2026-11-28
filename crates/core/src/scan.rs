@@ -1,5 +1,6 @@
 use crate::{
     api::{attachment, token, validate_files, Error, Result},
+    files::is_platform_directory,
     model::*,
     receive_conflicts::{name_key, numbered, ReceiveTarget},
     receiving::safe_name,
@@ -16,6 +17,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -25,6 +27,7 @@ use tokio_util::{io::ReaderStream, sync::CancellationToken};
 const MAX_ACTIVE: usize = 16;
 const MAX_PAGES: usize = 64;
 const MAX_SUBMISSIONS: usize = 256;
+const RECEIVE_FOLDER: &str = "扫码收件";
 
 pub(crate) struct Pages {
     pages: Mutex<HashMap<String, Arc<Page>>>,
@@ -280,7 +283,7 @@ pub(crate) async fn create(
             if !request.sources.is_empty() || !links.is_empty() {
                 return Err(Error::bad("交件页只能收集文件"));
             }
-            (Vec::new(), Some(app.target_directory().await?))
+            (Vec::new(), Some(dropoff_directory(&app).await?))
         }
     };
     let duration = Duration::from_secs(request.minutes * 60);
@@ -323,6 +326,27 @@ pub(crate) async fn create(
     let view = page.owner_view();
     pages.insert(page.id.clone(), page);
     Ok(Json(view))
+}
+
+async fn dropoff_directory(app: &App) -> Result<String> {
+    let directory = app.target_directory().await?;
+    if is_platform_directory(&directory) {
+        let io = app
+            .0
+            .file_io
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| Error::bad("接收目录不可用"))?;
+        return (io.subdirectory)(directory, RECEIVE_FOLDER.into())
+            .await
+            .map_err(Error::bad);
+    }
+    let directory = PathBuf::from(directory).join(RECEIVE_FOLDER);
+    tokio::fs::create_dir_all(&directory)
+        .await
+        .map_err(|e| Error::storage(format!("无法创建扫码收件目录：{e}")))?;
+    Ok(directory.to_string_lossy().into_owned())
 }
 
 pub(crate) async fn close(

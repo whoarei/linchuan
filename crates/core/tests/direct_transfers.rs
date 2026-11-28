@@ -343,6 +343,7 @@ async fn uri_sources_and_destination_descriptors_stream_without_path_based_copie
             let path = source_path.clone();
             Box::pin(async move { std::fs::File::open(path).map_err(|e| e.to_string()) })
         }),
+        subdirectory: Arc::new(|_, _| Box::pin(async { Err("unused".into()) })),
         inspect: Arc::new(|_, _| Box::pin(async { Ok(None) })),
         begin: Arc::new(|_, _| Box::pin(async { Err("unused".into()) })),
         finish: Arc::new(|_, _| Box::pin(async { Err("unused".into()) })),
@@ -353,6 +354,7 @@ async fn uri_sources_and_destination_descriptors_stream_without_path_based_copie
             let path = target_open.clone();
             Box::pin(async move { std::fs::File::open(path).map_err(|e| e.to_string()) })
         }),
+        subdirectory: Arc::new(|_, _| Box::pin(async { Err("unused".into()) })),
         inspect: Arc::new(|_, _| Box::pin(async { Ok(None) })),
         begin: Arc::new(move |_, _| {
             let path = target_create.clone();

@@ -76,6 +76,8 @@ test("different unpaired visitors submit privately and same-named files are save
   await work.getByRole("button", { name: "生成交件码" }).click();
   const shared = new URL(await work.getByLabel("访问链接").inputValue());
   await expect(work.getByRole("img", { name: "扫码交件二维码" })).toBeVisible();
+  const savedDirectory = path.resolve(".playwright", "device-2", "received", "扫码收件");
+  await expect(work.getByText(savedDirectory, { exact: true })).toBeVisible();
   expect(await work.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
   const guests = await Promise.all([browser.newContext(), browser.newContext()]);
   await Promise.all(guests.map(async (guest, index) => {
@@ -101,7 +103,7 @@ test("different unpaired visitors submit privately and same-named files are save
   await work.getByRole("button", { name: "收文件", exact: true }).click();
   await expect(work.getByRole("heading", { name: "已收文件 2" })).toBeVisible();
   const saved = await Promise.all(["照片.jpg", "照片 (1).jpg"].map((name) =>
-    readFile(path.join(".playwright", "device-2", "received", name), "utf8")));
+    readFile(path.join(savedDirectory, name), "utf8")));
   expect(saved.sort()).toEqual(["photo-0", "photo-1"]);
   const view = await (await request.get(boot.address + "/api/scan/visit/" + shared.pathname.split("/").pop())).json();
   expect(view.submissions).toBeUndefined();

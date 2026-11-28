@@ -11,7 +11,7 @@ const props = defineProps<{ addresses: string[] }>();
 const emit = defineEmits<{ copy: [text: string] }>();
 const actions = [
   { kind: "pickup", name: "发资料", description: "让访客扫码下载文件、图片或打开链接。", icon: Send },
-  { kind: "dropoff", name: "收文件", description: "让访客扫码交件，文件统一保存到接收目录。", icon: Inbox },
+  { kind: "dropoff", name: "收文件", description: "让访客扫码交件，文件统一保存到「扫码收件」文件夹。", icon: Inbox },
 ] as const;
 
 function emptyDraft() {
@@ -47,8 +47,8 @@ const visitorUrl = computed(() => page.value?.active && address.value
   ? `${address.value}/scan/${page.value.id}` : "");
 const directoryLabel = computed(() => {
   const directory = page.value?.directory || "";
-  if (directory === "@downloads") return "系统下载目录 / 邻传";
-  if (directory.startsWith("content://")) return "Android 自选接收目录";
+  if (directory.startsWith("@downloads/")) return `系统下载目录 / 邻传 / ${directory.slice("@downloads/".length)}`;
+  if (directory.startsWith("content://")) return "Android 自选接收目录 / 扫码收件";
   return directory;
 });
 
@@ -269,7 +269,7 @@ onUnmounted(() => {
               </div>
               <label>链接（每行一个，选填）<textarea v-model="draft.links" rows="2" maxlength="25000" placeholder="https://…" /></label>
             </template>
-            <p v-else class="scan-directory">收到的文件会保存到本机接收目录。</p>
+            <p v-else class="scan-directory">收到的文件会保存到本机接收目录下的「扫码收件」文件夹。</p>
             <div class="scan-row">
               <button class="primary" type="submit" :disabled="busy || (pickup && !draft.files.length && !draft.links.trim())">
                 <QrCode :size="16" />{{ busy ? '请稍候…' : `生成${codeLabel}` }}

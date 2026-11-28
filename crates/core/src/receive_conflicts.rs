@@ -1,4 +1,4 @@
-use crate::{api::Error, model::FileMeta, receiving::safe_name, App};
+use crate::{api::Error, files::is_platform_directory, model::FileMeta, receiving::safe_name, App};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -87,7 +87,7 @@ impl App {
         directory: &str,
         name: &str,
     ) -> Result<Option<ExistingEntry>, Error> {
-        if directory == "@downloads" || directory.starts_with("content://") {
+        if is_platform_directory(directory) {
             let io = self
                 .0
                 .file_io

@@ -60,7 +60,7 @@ fn default_directory(app: &tauri::AppHandle) -> String {
 pub async fn start(app: tauri::AppHandle, core: App) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
-        use linchuan_core::files::{PlatformFiles, PlatformOutput};
+        use linchuan_core::files::{is_platform_directory, PlatformFiles, PlatformOutput};
         use std::os::fd::FromRawFd;
         use std::sync::Arc;
         #[derive(serde::Deserialize)]
@@ -72,6 +72,7 @@ pub async fn start(app: tauri::AppHandle, core: App) -> Result<(), String> {
         struct Input {
             fd: i32,
         }
+        let subdirectory_app = app.clone();
         let inspect_app = app.clone();
         let open_app = app.clone();
         let begin_app = app.clone();
@@ -84,6 +85,22 @@ pub async fn start(app: tauri::AppHandle, core: App) -> Result<(), String> {
                     let input: Input =
                         mobile(app, "openInput", serde_json::json!({"location":location})).await?;
                     Ok(unsafe { std::fs::File::from_raw_fd(input.fd) })
+                })
+            }),
+            subdirectory: Arc::new(move |directory, name| {
+                let app = subdirectory_app.clone();
+                Box::pin(async move {
+                    #[derive(serde::Deserialize)]
+                    struct Subdirectory {
+                        directory: String,
+                    }
+                    let result: Subdirectory = mobile(
+                        app,
+                        "receiveSubdirectory",
+                        serde_json::json!({"directory":directory,"name":name}),
+                    )
+                    .await?;
+                    Ok(result.directory)
                 })
             }),
             inspect: Arc::new(move |directory, name| {
@@ -140,7 +157,7 @@ pub async fn start(app: tauri::AppHandle, core: App) -> Result<(), String> {
         core.set_space_probe(std::sync::Arc::new(move |directory| {
             let handle = handle.clone();
             Box::pin(async move {
-                if directory == "@downloads" || directory.starts_with("content://") {
+                if is_platform_directory(&directory) {
                     mobile::<linchuan_core::storage::DiskSpace>(
                         handle,
                         "storageInfo",

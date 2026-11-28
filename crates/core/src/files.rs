@@ -18,6 +18,7 @@ pub type IoFuture<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
 #[derive(Clone)]
 pub struct PlatformFiles {
     pub open: Arc<dyn Fn(String) -> IoFuture<std::fs::File> + Send + Sync>,
+    pub subdirectory: Arc<dyn Fn(String, String) -> IoFuture<String> + Send + Sync>,
     pub inspect: Arc<dyn Fn(String, String) -> IoFuture<Option<ExistingEntry>> + Send + Sync>,
     pub begin: Arc<dyn Fn(ReceiveTarget, String) -> IoFuture<PlatformOutput> + Send + Sync>,
     pub finish: Arc<dyn Fn(String, ReceiveTarget) -> IoFuture<SaveLocation> + Send + Sync>,
@@ -362,7 +363,7 @@ impl App {
         let directory = target.directory.clone();
         let name = target.name.clone();
         let platform = self.0.file_io.read().unwrap().clone();
-        let mobile = platform_destination(&directory);
+        let mobile = is_platform_directory(&directory);
         let (output, location) = if mobile {
             let io = platform
                 .as_ref()
@@ -605,8 +606,10 @@ impl App {
     }
 }
 
-fn platform_destination(directory: &str) -> bool {
-    directory == "@downloads" || directory.starts_with("content://")
+pub fn is_platform_directory(directory: &str) -> bool {
+    directory == "@downloads"
+        || directory.starts_with("@downloads/")
+        || directory.starts_with("content://")
 }
 
 async fn remove_partial(
@@ -614,7 +617,7 @@ async fn remove_partial(
     target: &ReceiveTarget,
     platform: Option<&PlatformFiles>,
 ) -> bool {
-    if platform_destination(&target.directory) {
+    if is_platform_directory(&target.directory) {
         let Some(io) = platform else { return false };
         return (io.abort)(location.into(), Some(target.clone()))
             .await
