@@ -1,13 +1,17 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
-import { ArrowUpRight, Check, Download, File, Image as ImageIcon, Link, UploadCloud, X } from "lucide-vue-next";
+import { ArrowUpRight, Check, Link, UploadCloud, X } from "lucide-vue-next";
 import BrandMark from "./BrandMark.vue";
+import ScanFiles from "./ScanFiles.vue";
 import { api, ApiError, upload } from "./api";
-import { scanId, scanSize, type ScanView } from "./scan";
+import { scanId, scanSize, type ScanAttachment, type ScanView } from "./scan";
 
 const props = defineProps<{ scanKey: string }>();
 const endpoint = `/api/scan/visit/${props.scanKey}`;
 const page = ref<ScanView>();
+const attachments = computed<ScanAttachment[]>(() => (page.value?.files ?? []).map((file) => ({
+  ...file, href: `${endpoint}/files/${file.id}`,
+})));
 const loading = ref(true);
 const unavailable = ref(false);
 const warning = ref("");
@@ -123,15 +127,7 @@ onUnmounted(() => {
         <template v-if="page.kind === 'pickup'">
           <section v-if="page.files.length" class="scan-section">
             <h2>文件</h2>
-            <ul class="scan-list">
-              <li v-for="file in page.files" :key="file.id">
-                <a class="scan-file-link" :href="`${endpoint}/files/${file.id}`" :aria-label="`下载 ${file.name}`" download>
-                  <component :is="file.mime.startsWith('image/') ? ImageIcon : File" :size="19" />
-                  <span><strong>{{ file.name }}</strong><small>{{ scanSize(file.size) }}</small></span>
-                  <Download :size="18" />
-                </a>
-              </li>
-            </ul>
+            <ScanFiles :files="attachments" />
           </section>
           <section v-if="page.links.length" class="scan-section">
             <h2>链接</h2>

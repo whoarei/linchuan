@@ -4,6 +4,7 @@ use crate::{
     model::*,
     receive_conflicts::{name_key, numbered, ReceiveTarget},
     receiving::safe_name,
+    scan_archive::Archive,
     App,
 };
 use axum::{
@@ -31,6 +32,7 @@ const RECEIVE_FOLDER: &str = "扫码收件";
 
 pub(crate) struct Pages {
     pages: Mutex<HashMap<String, Arc<Page>>>,
+    archives: Mutex<HashMap<String, Archive>>,
     uploads: Arc<Semaphore>,
     planning: tokio::sync::Mutex<()>,
     targets: Mutex<HashSet<(String, String)>>,
@@ -40,6 +42,7 @@ impl Default for Pages {
     fn default() -> Self {
         Self {
             pages: Mutex::default(),
+            archives: Mutex::default(),
             uploads: Arc::new(Semaphore::new(4)),
             planning: tokio::sync::Mutex::default(),
             targets: Mutex::default(),
@@ -58,10 +61,29 @@ impl Pages {
     }
 
     pub(crate) fn sweep(&self) {
-        self.pages
+        self.archives
             .lock()
             .unwrap()
-            .retain(|_, page| now().saturating_sub(page.view.expires_at) < RETENTION);
+            .retain(|_, archive| now().saturating_sub(archive.created_at) < RETENTION);
+        self.pages.lock().unwrap().retain(|_, page| {
+            if page.ensure_active().is_err() {
+                page.archives.lock().unwrap().clear();
+            }
+            now().saturating_sub(page.view.expires_at) < RETENTION
+        });
+    }
+
+    pub(crate) fn add_archive(
+        &self,
+        id: String,
+        archive: Archive,
+    ) -> std::result::Result<(), String> {
+        let mut archives = self.archives.lock().unwrap();
+        if archives.len() >= 64 {
+            return Err("待添加的目录过多，请先移除不用的目录".into());
+        }
+        archives.insert(id, archive);
+        Ok(())
     }
 
     async fn claim_target(
@@ -166,6 +188,7 @@ pub(crate) struct Page {
     deadline: Instant,
     closed: CancellationToken,
     files: Vec<StoredFile>,
+    archives: Mutex<Vec<Arc<tempfile::TempPath>>>,
     directory: Option<String>,
     submissions: Mutex<HashMap<String, Option<Receipt>>>,
 }
@@ -258,12 +281,14 @@ pub(crate) async fn create(
                 .ok_or_else(|| Error::bad("请输入有效的 HTTP 或 HTTPS 链接"))
         })
         .collect::<Result<_>>()?;
+    let mut used_archives = HashMap::new();
     let (files, directory) = match request.kind {
         Kind::Pickup => {
             if request.sources.is_empty() && links.is_empty() {
                 return Err(Error::bad("请至少添加一个文件或链接"));
             }
             let sources = app.0.sources.lock().unwrap();
+            let archives = app.0.scan.archives.lock().unwrap();
             let files = request
                 .sources
                 .iter()
@@ -272,6 +297,14 @@ pub(crate) async fn create(
                         .get(id)
                         .filter(|(_, registered)| now().saturating_sub(*registered) < RETENTION)
                         .map(|(file, _)| file.clone())
+                        .or_else(|| {
+                            let archive = archives.get(id)?;
+                            if now().saturating_sub(archive.created_at) >= RETENTION {
+                                return None;
+                            }
+                            used_archives.insert(id.clone(), archive.path.clone());
+                            Some(archive.file.clone())
+                        })
                         .ok_or_else(|| Error::bad("原文件引用已失效，请重新选择"))?;
                     file.meta.id = uid();
                     Ok(file)
@@ -286,6 +319,7 @@ pub(crate) async fn create(
             (Vec::new(), Some(dropoff_directory(&app).await?))
         }
     };
+    let archive_ids: Vec<_> = used_archives.keys().cloned().collect();
     let duration = Duration::from_secs(request.minutes * 60);
     let page = Arc::new(Page {
         id: secret(),
@@ -301,6 +335,7 @@ pub(crate) async fn create(
         deadline: Instant::now() + duration,
         closed: CancellationToken::new(),
         files,
+        archives: Mutex::new(used_archives.into_values().collect()),
         directory,
         submissions: Mutex::default(),
     });
@@ -325,6 +360,11 @@ pub(crate) async fn create(
     }
     let view = page.owner_view();
     pages.insert(page.id.clone(), page);
+    drop(pages);
+    let mut archives = app.0.scan.archives.lock().unwrap();
+    for id in archive_ids {
+        archives.remove(&id);
+    }
     Ok(Json(view))
 }
 
@@ -357,7 +397,67 @@ pub(crate) async fn close(
     owner(&app, &headers).await?;
     let page = app.0.scan.get(&id)?;
     page.closed.cancel();
+    page.archives.lock().unwrap().clear();
     Ok(Json(page.owner_view()))
+}
+
+pub(crate) async fn discard_archive(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<bool>> {
+    owner(&app, &headers).await?;
+    app.0.scan.archives.lock().unwrap().remove(&id);
+    Ok(Json(true))
+}
+
+pub(crate) async fn preview_source(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response> {
+    owner(&app, &headers).await?;
+    let file = app
+        .0
+        .sources
+        .lock()
+        .unwrap()
+        .get(&id)
+        .filter(|(file, registered)| {
+            now().saturating_sub(*registered) < RETENTION
+                && file.meta.size <= 32 * 1024 * 1024
+                && matches!(
+                    file.meta.mime.as_str(),
+                    "image/png"
+                        | "image/jpeg"
+                        | "image/gif"
+                        | "image/webp"
+                        | "image/bmp"
+                        | "image/avif"
+                )
+        })
+        .map(|(file, _)| file.clone())
+        .ok_or_else(Error::missing)?;
+    let input = app.open_source(&file).await.map_err(Error::bad)?;
+    let body = Body::from_stream(ReaderStream::new(input.take(file.meta.size)));
+    attachment(body, file.meta.size, &file.meta.name)
+}
+
+pub(crate) async fn delete_dropoff(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<bool>> {
+    owner(&app, &headers).await?;
+    let mut pages = app.0.scan.pages.lock().unwrap();
+    if let Some(page) = pages.get(&id) {
+        if page.view.kind != Kind::Dropoff {
+            return Err(Error::missing());
+        }
+        page.closed.cancel();
+        pages.remove(&id);
+    }
+    Ok(Json(true))
 }
 
 impl App {
@@ -396,8 +496,9 @@ pub(crate) async fn download(
         .clone()
         .try_acquire_owned()
         .map_err(|_| Error::conflict("同时下载过多，请稍后重试"))?;
-    let input = app.open_source(file).await.map_err(Error::bad)?;
+    let input = app.open_source(file).await;
     page.ensure_active()?;
+    let input = input.map_err(Error::bad)?;
     let stream = futures_util::stream::try_unfold(
         (ReaderStream::new(input.take(length)), page, permit),
         |(mut reader, page, permit)| async move {

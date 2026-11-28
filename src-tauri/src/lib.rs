@@ -142,6 +142,7 @@ pub fn run() {
             assistance_linux::assistance_linux_frame,
             assistance_linux::assistance_linux_message,
             sending::choose_send_files,
+            sending::choose_scan_directory,
             desktop::desktop_settings,
             desktop::desktop_set_autostart,
             desktop::desktop_set_close_to_tray,

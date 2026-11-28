@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
-import { ArrowLeft, ChevronRight, Copy, FolderOpen, Inbox, Paperclip, Plus, QrCode, Send, X } from "lucide-vue-next";
+import { ArrowLeft, ChevronRight, Copy, FolderOpen, Inbox, Paperclip, Plus, QrCode, Send } from "lucide-vue-next";
 import { invoke } from "@tauri-apps/api/core";
 import QRCode from "qrcode";
+import ScanFiles from "./ScanFiles.vue";
 import { api } from "./api";
-import { scanSize, type ScanKind, type ScanPage } from "./scan";
+import { useModalFocus } from "./useModalFocus";
+import { scanSize, type ScanAttachment, type ScanKind, type ScanPage } from "./scan";
 import type { NativeSelection } from "./types";
 
 const props = defineProps<{ addresses: string[] }>();
@@ -14,8 +16,10 @@ const actions = [
   { kind: "dropoff", name: "收文件", description: "让访客扫码交件，文件统一保存到「扫码收件」文件夹。", icon: Inbox },
 ] as const;
 
+type DraftFile = NativeSelection & { archive?: boolean };
+
 function emptyDraft() {
-  return { title: "", note: "", minutes: 60, links: "", files: [] as NativeSelection[] };
+  return { title: "", note: "", minutes: 60, links: "", files: [] as DraftFile[] };
 }
 
 const drafts = reactive({ pickup: emptyDraft(), dropoff: emptyDraft() });
@@ -24,6 +28,7 @@ const kind = ref<ScanKind>();
 const stage = ref<"create" | "list" | "detail">("create");
 const selected = ref("");
 const busy = ref(false);
+const choosingDirectory = ref(false);
 const error = ref("");
 const listError = ref("");
 const listLoaded = ref(false);
@@ -35,8 +40,13 @@ const copyAddress = ref<HTMLInputElement>();
 let poll: ReturnType<typeof setInterval>;
 let refreshing = false;
 let revision = 0;
+let disposed = false;
+let publishing = false;
 
 const draft = computed(() => drafts[kind.value ?? "pickup"]);
+const draftFiles = computed<ScanAttachment[]>(() => draft.value.files.map((file) => ({
+  ...file, id: file.source_id, previewPath: `/api/scan/sources/${file.source_id}`,
+})));
 const pickup = computed(() => kind.value === "pickup");
 const newLabel = computed(() => pickup.value ? "新建取件页" : "新建交件页");
 const recordsLabel = computed(() => pickup.value ? "取件记录" : "交件记录");
@@ -51,6 +61,9 @@ const directoryLabel = computed(() => {
   if (directory.startsWith("content://")) return "Android 自选接收目录 / 扫码收件";
   return directory;
 });
+const pendingDelete = ref<ScanPage>();
+const deleteDialog = ref<HTMLElement>();
+useModalFocus(computed(() => pendingDelete.value?.id ?? ""), deleteDialog, cancelDelete);
 
 watch(() => props.addresses, (addresses) => {
   if (!addresses.includes(address.value)) address.value = addresses[0] || "";
@@ -138,10 +151,43 @@ async function pickFiles() {
   }
 }
 
+async function pickDirectory() {
+  if (busy.value || draft.value.files.length >= 64) return;
+  busy.value = true;
+  choosingDirectory.value = true;
+  error.value = "";
+  const selectedFiles = draft.value.files;
+  try {
+    const archive = await invoke<NativeSelection | null>("choose_scan_directory");
+    if (!archive) return;
+    const file = { ...archive, archive: true };
+    if (disposed) discardArchive(file);
+    else selectedFiles.push(file);
+  } catch (failure) {
+    error.value = String(failure);
+  } finally {
+    choosingDirectory.value = false;
+    busy.value = false;
+  }
+}
+
+function discardArchive(file: DraftFile) {
+  if (!file.archive) return;
+  void api(`/api/scan/sources/${file.source_id}/discard`, {}, { keepalive: true }).catch(() => {});
+}
+
+function removeFile(id: string) {
+  const index = draft.value.files.findIndex((file) => file.source_id === id);
+  if (index < 0) return;
+  const [file] = draft.value.files.splice(index, 1);
+  discardArchive(file);
+}
+
 async function publish() {
   const currentKind = kind.value;
   if (busy.value || !currentKind) return;
   busy.value = true;
+  publishing = true;
   revision++;
   error.value = "";
   try {
@@ -160,6 +206,8 @@ async function publish() {
   } catch (failure) {
     error.value = (failure as Error).message;
   } finally {
+    publishing = false;
+    if (disposed) drafts.pickup.files.forEach(discardArchive);
     busy.value = false;
   }
 }
@@ -172,6 +220,37 @@ async function closePage() {
   try {
     const result = await api<ScanPage>(`/api/scan/${page.value.id}/close`, {});
     pages.value = pages.value.map((item) => item.id === result.id ? result : item);
+  } catch (failure) {
+    error.value = (failure as Error).message;
+  } finally {
+    busy.value = false;
+  }
+}
+
+function requestDelete(item: ScanPage) {
+  error.value = "";
+  pendingDelete.value = item;
+}
+
+function cancelDelete() {
+  if (busy.value) return;
+  pendingDelete.value = undefined;
+  error.value = "";
+}
+
+async function deleteDropoff() {
+  const item = pendingDelete.value;
+  if (busy.value || !item) return;
+  busy.value = true;
+  revision++;
+  error.value = "";
+  try {
+    await api<boolean>(`/api/scan/${item.id}/delete`, {});
+    pages.value = pages.value.filter((page) => page.id !== item.id);
+    if (selected.value === item.id) selected.value = "";
+    pendingDelete.value = undefined;
+    await nextTick();
+    pageHeading.value?.focus();
   } catch (failure) {
     error.value = (failure as Error).message;
   } finally {
@@ -194,8 +273,10 @@ onMounted(() => {
   }, 4000);
 });
 onUnmounted(() => {
+  disposed = true;
   clearInterval(poll);
   revision++;
+  if (!publishing) drafts.pickup.files.forEach(discardArchive);
 });
 </script>
 
@@ -258,14 +339,13 @@ onUnmounted(() => {
               <div>
                 <div class="scan-row">
                   <h2>资料</h2>
-                  <button type="button" class="secondary" :disabled="busy" @click="pickFiles"><Paperclip :size="16" />添加文件或图片</button>
+                  <div class="scan-row">
+                    <button type="button" class="secondary" :disabled="busy || draft.files.length >= 64" @click="pickFiles"><Paperclip :size="16" />添加文件或图片</button>
+                    <button type="button" class="secondary" :disabled="busy || draft.files.length >= 64" @click="pickDirectory"><FolderOpen :size="16" />添加目录</button>
+                  </div>
                 </div>
-                <ul v-if="draft.files.length" class="scan-list">
-                  <li v-for="(file, index) in draft.files" :key="file.source_id">
-                    <span><strong>{{ file.name }}</strong><small>{{ scanSize(file.size) }}</small></span>
-                    <button type="button" class="icon-button" :disabled="busy" :aria-label="`移除 ${file.name}`" @click="draft.files.splice(index, 1)"><X :size="15" /></button>
-                  </li>
-                </ul>
+                <p v-if="choosingDirectory" class="scan-directory" role="status">正在准备目录 ZIP…</p>
+                <ScanFiles v-if="draftFiles.length" :files="draftFiles" :busy="busy" editable @remove="removeFile" />
               </div>
               <label>链接（每行一个，选填）<textarea v-model="draft.links" rows="2" maxlength="25000" placeholder="https://…" /></label>
             </template>
@@ -285,13 +365,14 @@ onUnmounted(() => {
             <p v-else-if="!matching.length && !listError">暂无页面</p>
             <ul v-if="matching.length" class="scan-list">
               <li v-for="item in matching" :key="item.id">
-                <button class="scan-page-row" type="button" @click="openPage(item.id)">
+                <button class="scan-page-row" type="button" :disabled="busy" @click="openPage(item.id)">
                   <span>
                     <strong>{{ item.title }}</strong>
                     <small>{{ item.active ? '开放中' : '已结束' }} · {{ pickup ? `${item.files.length} 个文件 · ${item.links.length} 个链接` : `${item.submissions.length} 个文件` }}</small>
                   </span>
                   <ChevronRight :size="17" />
                 </button>
+                <button v-if="!pickup" class="danger-button" type="button" :disabled="busy" :aria-label="`删除交件记录 ${item.title}`" @click="requestDelete(item)">删除</button>
               </li>
             </ul>
             <p v-if="listError" class="error" role="alert">{{ listError }}</p>
@@ -347,8 +428,21 @@ onUnmounted(() => {
             <p v-else class="scan-empty">还没有收到文件</p>
           </section>
         </template>
-        <p v-if="error" class="error" role="alert">{{ error }}</p>
+        <p v-if="error && !pendingDelete" class="error" role="alert">{{ error }}</p>
       </template>
     </div>
   </main>
+  <Teleport to="body">
+    <div v-if="pendingDelete" class="modal-backdrop" @click.self="cancelDelete">
+      <section ref="deleteDialog" class="modal" role="dialog" aria-modal="true" aria-labelledby="scan-delete-title" aria-describedby="scan-delete-details" tabindex="-1">
+        <h2 id="scan-delete-title">删除交件记录</h2>
+        <p id="scan-delete-details" class="scan-note">删除「{{ pendingDelete.title }}」的交件记录？{{ pendingDelete.active ? '删除后，交件码和访问链接将失效。' : '' }}已保存的文件仍可在扫码收件目录中查看。</p>
+        <p v-if="error" class="error" role="alert">{{ error }}</p>
+        <div class="modal-actions">
+          <button type="button" class="secondary" :disabled="busy" @click="cancelDelete">取消</button>
+          <button type="button" class="danger-button" :disabled="busy" @click="deleteDropoff">{{ busy ? '正在删除…' : '确认删除' }}</button>
+        </div>
+      </section>
+    </div>
+  </Teleport>
 </template>

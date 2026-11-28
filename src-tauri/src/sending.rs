@@ -5,6 +5,49 @@ use tauri::State;
 use tauri::{Emitter, Manager};
 
 #[tauri::command]
+pub async fn choose_scan_directory(
+    app: tauri::AppHandle,
+    runtime: State<'_, Runtime>,
+) -> Result<Option<SelectedFile>, String> {
+    let core = runtime.0.get().ok_or("服务尚未就绪")?.clone();
+    #[cfg(target_os = "android")]
+    {
+        #[derive(serde::Deserialize)]
+        struct Directory {
+            name: Option<String>,
+            #[serde(default)]
+            entries: Vec<linchuan_core::scan_archive::ArchiveEntry>,
+        }
+        let directory: Directory =
+            crate::receiving::mobile(app, "pickArchiveDirectory", serde_json::json!({})).await?;
+        let Some(name) = directory.name else {
+            return Ok(None);
+        };
+        core.archive_scan_entries(name, directory.entries)
+            .await
+            .map(Some)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        let selected = tauri::async_runtime::spawn_blocking(move || {
+            app.dialog()
+                .file()
+                .set_title("选择要添加的目录")
+                .blocking_pick_folder()
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let Some(selected) = selected else {
+            return Ok(None);
+        };
+        core.archive_scan_directory(selected.into_path().map_err(|e| e.to_string())?)
+            .await
+            .map(Some)
+    }
+}
+
+#[tauri::command]
 pub async fn choose_send_files(
     app: tauri::AppHandle,
     runtime: State<'_, Runtime>,

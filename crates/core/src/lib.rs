@@ -12,6 +12,7 @@ mod preferences;
 pub mod receive_conflicts;
 pub mod receiving;
 mod scan;
+pub mod scan_archive;
 pub mod storage;
 mod store;
 mod transport;

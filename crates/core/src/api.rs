@@ -141,6 +141,12 @@ pub fn router(app: App, secure: bool) -> Router {
             get(crate::scan::list).post(crate::scan::create),
         )
         .route("/api/scan/{id}/close", post(crate::scan::close))
+        .route("/api/scan/{id}/delete", post(crate::scan::delete_dropoff))
+        .route("/api/scan/sources/{id}", get(crate::scan::preview_source))
+        .route(
+            "/api/scan/sources/{id}/discard",
+            post(crate::scan::discard_archive),
+        )
         .route("/api/scan/visit/{key}", get(crate::scan::visit))
         .route(
             "/api/scan/visit/{key}/files/{id}",

@@ -440,6 +440,57 @@ class ReceivingPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   @Command
+  fun pickArchiveDirectory(invoke: Invoke) {
+    try {
+      val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+      startActivityForResult(invoke, intent, "archiveDirectoryResult")
+    } catch (e: Exception) { invoke.reject("无法打开目录选择器：${e.message}") }
+  }
+
+  @ActivityCallback
+  fun archiveDirectoryResult(invoke: Invoke, result: ActivityResult) {
+    val tree = result.data?.data
+    if (result.resultCode != Activity.RESULT_OK || tree == null) { invoke.resolve(JSObject()); return }
+    Thread {
+      try {
+        val rootId = DocumentsContract.getTreeDocumentId(tree)
+        val name = displayName(DocumentsContract.buildDocumentUriUsingTree(tree, rootId)) ?: "目录"
+        val entries = org.json.JSONArray()
+        val pending = ArrayDeque<Pair<String, List<String>>>()
+        pending.add(rootId to emptyList())
+        val visited = mutableSetOf(rootId)
+        val columns = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, OpenableColumns.DISPLAY_NAME,
+          DocumentsContract.Document.COLUMN_MIME_TYPE, OpenableColumns.SIZE)
+        while (pending.isNotEmpty()) {
+          val (parentId, parentPath) = pending.removeLast()
+          val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId)
+          val cursor = resolver.query(children, columns, null, null, null) ?: throw Exception("无法读取目录")
+          cursor.use {
+            while (it.moveToNext()) {
+              val id = it.getString(0)
+              val path = parentPath + it.getString(1)
+              val entry = JSObject().put("path", org.json.JSONArray(path))
+              if (it.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR) {
+                if (!visited.add(id)) throw Exception("目录中包含重复引用")
+                pending.add(id to path)
+              } else {
+                val uri = DocumentsContract.buildDocumentUriUsingTree(tree, id)
+                val size = if (it.isNull(3)) resolver.openAssetFileDescriptor(uri, "r")?.use { fd -> fd.length }
+                  else it.getLong(3)
+                if (size == null || size < 0) throw Exception("无法读取文件大小：${path.last()}")
+                entry.put("location", uri.toString()).put("size", size)
+              }
+              entries.put(entry)
+            }
+          }
+        }
+        invoke.resolve(JSObject().put("name", name).put("entries", entries))
+      } catch (e: Exception) { invoke.reject("无法读取目录：${e.message}") }
+    }.start()
+  }
+
+  @Command
   fun pickDirectory(invoke: Invoke) {
     try {
       val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(

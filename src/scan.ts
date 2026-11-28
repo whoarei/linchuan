@@ -2,6 +2,10 @@ import type { FileMeta } from "./types";
 
 export type ScanKind = "pickup" | "dropoff";
 
+export type ScanAttachment = FileMeta & (
+  { href: string; previewPath?: never } | { previewPath: string; href?: never }
+);
+
 export interface ScanView {
   kind: ScanKind;
   title: string;

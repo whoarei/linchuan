@@ -1,6 +1,7 @@
 use linchuan_core::{App, Bootstrap, Options};
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
+use std::io::{Cursor, Read};
 
 async fn start() -> (tempfile::TempDir, App, Bootstrap, Client) {
     let directory = tempfile::tempdir().unwrap();
@@ -122,6 +123,53 @@ async fn pickup_downloads_original_bytes_for_multiple_visitors_until_closed() {
         client.get(download).send().await.unwrap().status(),
         StatusCode::GONE
     );
+    app.stop();
+}
+
+#[tokio::test]
+async fn archived_directory_download_keeps_nested_names_and_empty_folders() {
+    let (directory, app, boot, client) = start().await;
+    let folder = directory.path().join("分享资料");
+    std::fs::create_dir_all(folder.join("照片")).unwrap();
+    std::fs::create_dir_all(folder.join("空目录")).unwrap();
+    std::fs::write(folder.join("照片").join("说明.txt"), "资料内容").unwrap();
+    let archive = app.archive_scan_directory(folder).await.unwrap();
+    assert_eq!(archive.name, "分享资料.zip");
+    let owner = format!("{}/api/scan", boot.address);
+    let page: Value = client
+        .post(&owner)
+        .bearer_auth(&boot.token)
+        .json(&json!({
+            "kind":"pickup", "title":"目录分享", "minutes":15, "sources":[archive.source_id],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = page["id"].as_str().unwrap();
+    let file = page["files"][0]["id"].as_str().unwrap();
+    let bytes = client
+        .get(format!("{owner}/visit/{id}/files/{file}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    assert!(zip.by_name("分享资料/空目录/").unwrap().is_dir());
+    let mut actual = String::new();
+    zip.by_name("分享资料/照片/说明.txt")
+        .unwrap()
+        .read_to_string(&mut actual)
+        .unwrap();
+    assert_eq!(actual, "资料内容");
     app.stop();
 }
 
